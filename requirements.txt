@@ -7,3 +7,5 @@ z3-solver>=4.12
 openai>=1.30
 tqdm
 playwright        # real-world testbed only
+scipy>=1.10
+itu-p1203 @ git+https://github.com/itu-p1203/itu-p1203.git

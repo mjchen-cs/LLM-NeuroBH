@@ -13,7 +13,9 @@ algorithm sees exactly the same player integration:
                    festive | dynamic | robustmpc
   POST /report  {"network": "wifi", "policy": "...", "session": "...", "qoe": ..., "bitrate_mbps": ...,
                  "rebuf_ratio": ..., "latency_s": ..., "fluctuation": ..., "startup_s": ...}
-        -> appends one row to data/realworld.csv  (plotted by experiments/plot_testbed.py)
+        -> appends one row to data/realworld.csv  (plotted by experiments/plot_testbed.py);
+           rows with "live": 1 (low-latency live, player.html?live=1) go to data/realworld_live.csv and
+           their per-segment rows to data/realworld_live_chunks.csv
 
 Run:  python deploy/abr_server.py --ckpt ckpt/neurobh.pt --pensieve ckpt/pensieve.pt --llm glm-4-flash
 Then open deploy/player.html?policy=neurobh&network=wifi  (served by any static web server).
@@ -42,6 +44,10 @@ from neurobh.video import Video, vmaf_model                   # noqa: E402
 
 REPORT_FIELDS = ["network", "video", "policy", "session", "qoe", "qoe_vmaf", "vmaf", "bitrate_mbps", "rebuf_ratio",
                  "latency_s", "fluctuation", "startup_s", "intent"]
+# low-latency live sessions (player.html?live=1) go to a separate file, <report>_live.csv
+LIVE_FIELDS = ["network", "video", "policy", "session", "qoe", "qoe_vmaf", "vmaf", "bitrate_mbps", "rebuf_ratio",
+               "stall_count", "stall_s", "latency_mean", "latency_p50", "latency_p95", "latency_ok", "rate_adj_frac",
+               "target_s", "bound_s", "fluctuation", "startup_s", "played_s", "intent"]
 CHUNK_FIELDS = ["time", "network", "policy", "session", "chunk", "req", "bytes", "dl_time", "client_kbps",
                 "server_kbps", "sample_used_kbps", "pred_bw", "buffer", "level", "max_buffer", "intervened"]
 
@@ -74,11 +80,14 @@ def smooth_spec():
 def build_handler(agents, predictor, llm_service, report_path):
     sessions, lock = {}, threading.Lock()
     chunk_path = os.path.join(os.path.dirname(report_path) or ".", "realworld_chunks.csv")
+    live_path = os.path.splitext(report_path)[0] + "_live.csv"
+    live_chunk_path = os.path.join(os.path.dirname(report_path) or ".", "realworld_live_chunks.csv")
 
-    def log_chunk(row):
+    def log_chunk(row, live=False):
         with lock:
-            new = not os.path.exists(chunk_path)
-            with open(chunk_path, "a", newline="", encoding="utf-8") as f:
+            cp = live_chunk_path if live else chunk_path
+            new = not os.path.exists(cp)
+            with open(cp, "a", newline="", encoding="utf-8") as f:
                 w = csv.DictWriter(f, fieldnames=CHUNK_FIELDS, extrasaction="ignore")
                 if new: w.writeheader()
                 w.writerow(row)
@@ -105,6 +114,14 @@ def build_handler(agents, predictor, llm_service, report_path):
                 sessions.setdefault(sid, {})["spec"] = res.spec
                 return self._send({"spec": res.spec.to_dict(), "verified": res.verified,
                                    "fallback": res.fallback, "rounds": res.rounds})
+            if self.path == "/report" and req.get("live"):
+                with lock:
+                    new = not os.path.exists(live_path)
+                    with open(live_path, "a", newline="", encoding="utf-8") as f:
+                        w = csv.DictWriter(f, fieldnames=LIVE_FIELDS, extrasaction="ignore")
+                        if new: w.writeheader()
+                        w.writerow(req)
+                return self._send({"ok": True})
             if self.path == "/report":
                 with lock:
                     new = not os.path.exists(report_path)
@@ -155,6 +172,10 @@ def build_handler(agents, predictor, llm_service, report_path):
                 else:
                     ss[key] = classic[pol_name]()
                 if hasattr(ss[key], "reset"): ss[key].reset()
+                if getattr(ss[key], "shield", None) is not None:      # CMAF chunked transfer (LL live)
+                    ss[key].shield.chunked = bool(req.get("live"))
+                if hasattr(ss[key], "obs_buffer_offset"):
+                    ss[key].obs_buffer_offset = float(C.CHUNK_LEN) if req.get("live") else 0.0
             # the maximum buffer is SERVER state (as in the simulator): it starts at the spec's initial
             # value clipped to its max_buffer cap, e.g. 10 s for "ALWAYS max_buffer <= 10"; the value
             # sent by the player is ignored, otherwise a too large start value violates the spec forever
@@ -176,7 +197,8 @@ def build_handler(agents, predictor, llm_service, report_path):
                            "bytes": last.get("bytes"), "dl_time": last.get("dl_time"),
                            "client_kbps": last.get("client_kbps"), "server_kbps": last.get("server_kbps"),
                            "sample_used_kbps": samples[-1], "pred_bw": pred, "buffer": s["buffer"],
-                           "level": int(lv), "max_buffer": mb, "intervened": int(bool(inter))})
+                           "level": int(lv), "max_buffer": mb, "intervened": int(bool(inter))},
+                          live=bool(req.get("live")))
             return self._send({"level": int(lv), "max_buffer": mb, "intervened": bool(inter), "pred_bw": pred})
 
         def log_message(self, *a):

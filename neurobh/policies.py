@@ -23,12 +23,16 @@ class NeuroBHPolicy:
         self.agent, self.spec, self.name = agent, spec, name
         self.shield = Shield(spec, eta=eta) if use_shield else None
         self.det = deterministic
+        # LL live (CMAF chunked transfer): the policy sees the VoD-equivalent buffer b + L, which has the
+        # same worst-case trough (see Shield.chunked); the shield checks the true state s
+        self.obs_buffer_offset = 0.0
 
     def reset(self):
         pass
 
     def act(self, env, s):
-        obs = env.observe(s, self.spec)
+        so = dict(s, buffer=s["buffer"] + self.obs_buffer_offset) if self.obs_buffer_offset else s
+        obs = env.observe(so, self.spec)
         lv, d, _, _ = self.agent.act(obs, self.det)
         if self.shield is None:
             return lv, d, False
@@ -245,3 +249,66 @@ def run_episode(env, policy, spec, trace_idx=None, video_idx=None, start=None):
         delay = getattr(policy, "last_delay", 0.0)
         s, _, done, _ = env.step(lv, d, inter, extra_delay=delay)
     return env.log
+
+
+# ----------------------------------------------------------------------------- Comyco
+class OracleMPC:
+    """Expert of Comyco (Huang et al., ACM MM'19): an 'instant solver' that knows the
+    actual future throughput.  Here: exhaustive search over the next h chunks with the
+    true average bandwidth of the trace over the next h*L seconds, maximising the
+    VMAF-based QoE with the default weights."""
+    name = "OracleMPC"
+    def __init__(self, spec, horizon=5):
+        self.h, self.w, self.combos = horizon, spec.weights, None
+    def reset(self): pass
+    def future_bw(self, env, seconds):
+        ptr, off, t, acc = env.ptr, env.offset, 0.0, 0.0
+        while t < seconds:
+            d = env._seg_dur(ptr) - off
+            d = min(d, seconds - t)
+            acc += env.trace.bw[ptr] * d; t += d; off = 0.0; ptr = (ptr + 1) % len(env.trace.bw)
+        return max(acc / seconds * C.PACKET_PAYLOAD, 1.0)
+    def act(self, env, s):
+        K, L = env.K, env.L
+        h = max(1, min(self.h, s["remaining"]))
+        if self.combos is None or self.combos.shape[1] != h:
+            self.combos = np.array(list(itertools.product(range(K), repeat=h)))
+        bw = self.future_bw(env, h * L)
+        i0 = s["chunk"]; vid = env.video
+        idx = np.minimum(np.arange(i0, i0 + h), vid.n_chunks - 1)
+        sizes = vid.sizes[:, idx]; vm = vid.vmaf[:, idx]; dyn = vid.dynamic[idx]
+        n = len(self.combos)
+        buf = np.full(n, s["buffer"]); qoe = np.zeros(n)
+        prev_v = np.full(n, vid.vmaf[s["prev_level"], max(i0 - 1, 0)])
+        for t in range(h):
+            lv = self.combos[:, t]
+            dt = sizes[lv, t] * 8 / 1000 / bw + C.RTT
+            reb = np.maximum(dt - buf, 0)
+            buf = np.minimum(np.maximum(buf - dt, 0) + L, 60.0)
+            v = vm[lv, t]
+            wq = self.w.delta if dyn[t] else self.w.alpha
+            qoe += wq * v - self.w.epsilon * np.abs(v - prev_v) - self.w.beta * reb
+            prev_v = v
+        return int(self.combos[np.argmax(qoe), 0]), D0, False
+
+
+class Comyco:
+    """Comyco student: the same CNN trunk as Pensieve/NeuroBH (without buffer action),
+    trained by imitation learning (behaviour cloning + DAgger-style aggregation) from
+    OracleMPC.  Quality-aware: next-chunk VMAF is part of its input."""
+    name = "Comyco"
+    def __init__(self, path, spec):
+        import torch
+        from .agent import Trunk
+        ck = torch.load(path, map_location="cpu")
+        self.K = ck["K"]
+        self.net = torch.nn.Sequential()
+        self.trunk = Trunk(self.K); self.head = torch.nn.Linear(128, self.K)
+        self.trunk.load_state_dict(ck["trunk"]); self.head.load_state_dict(ck["head"])
+        self.trunk.eval(); self.head.eval(); self.spec = spec
+    def reset(self): pass
+    def act(self, env, s):
+        import torch
+        with torch.no_grad():
+            x = torch.as_tensor(env.observe(s, self.spec)).unsqueeze(0)
+            return int(self.head(self.trunk(x)).argmax()), D0, False

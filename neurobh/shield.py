@@ -34,6 +34,9 @@ class Shield:
         self.L = L
         self.eta = spec.profile["eta"] if eta is None else eta
         self.b_req = spec.buffer_floor()
+        # chunked (CMAF low-latency live) transfer: the segment enters the buffer progressively while it
+        # is produced, so the buffer only drains if the bitrate exceeds the bandwidth (set per request)
+        self.chunked = False
 
     # ---------------------------------------------------------------- core
     def successor(self, buf, mb_old, prev_level, pred_bw, level, delta_idx, size_bytes, bw=None):
@@ -41,7 +44,10 @@ class Shield:
         worst-case bandwidth of P0 is used; otherwise bw is the realised one."""
         bw_eff = pred_bw * (1 - self.eta) if bw is None else bw
         bw_eff = max(bw_eff, 1.0)
-        trough = buf - size_bytes * 8 / 1000.0 / bw_eff
+        if self.chunked:          # download takes max(L, L r/bw); net drain L (r/bw - 1) if r > bw
+            trough = buf - max(0.0, size_bytes * 8 / 1000.0 / bw_eff - self.L)
+        else:                     # VoD: the whole segment is downloaded before it can be played
+            trough = buf - size_bytes * 8 / 1000.0 / bw_eff
         mb_new = float(np.clip(mb_old + C.BUF_DELTAS[delta_idx], C.MAX_BUFFER_MIN, C.MAX_BUFFER_MAX))
         r = self.bitrates[level]
         sw = max(level - prev_level, 0)        # up-switch steps (down-switches always allowed)

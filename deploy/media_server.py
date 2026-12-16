@@ -23,6 +23,19 @@ Without tc (kernel lacks sch_htb/netem, e.g. Jetson):
     python3 media_server.py --root dash/ --port 8080 --cc cubic --pace-zip hsdpa.zip --log server_log.csv
     (per-socket pacing cap follows the traces; ground truth -> gt_pace.csv)
 Optional TLS: --cert fullchain.pem --key privkey.pem (needed only if the player page is https).
+
+Low-latency LIVE mode (TMM revision; pseudo-live from pre-encoded levels, no transcoding):
+    python3 media_server.py --root ~/neurobh/dash --port 8080 --cc cubic --pace-zip lumos4g.zip \
+            --pace-cap-mbps 30 --log server_log.csv --live ugc=~/neurobh/dash/ugc/_levels --live-host 192.168.0.34
+  * GET /neurobh/live/restart?name=ugc  (re)starts ffmpeg, which replays dash/ugc/_levels/v0..v5.mp4 + a.m4a in
+    real time (-re -stream_loop -1, -c copy) as LL-DASH (4 s segments, 0.5 s CMAF chunks) into <root>/live/ugc/;
+    the player opens http://<host>:8080/live/ugc/manifest.mpd.  sizes.json is copied next to the manifest.
+  * segments that are still being written are sent with HTTP chunked transfer while ffmpeg appends to them;
+    their bandwidth sample is the ACK rate of the bursts of new CMAF chunks (bytes-weighted, first pacing quantum excluded; an
+    app-limited segment, whose bursts are too small to measure, holds the last estimate and probes upwards
+    by 15% per segment, as BBR does); the
+    transfer as a whole is limited by the encoder, not by the network.
+  * GET /neurobh/time returns the server clock (ISO 8601, UTCTiming of the manifest).
 Only the Python standard library is required.
 """
 import argparse
@@ -38,6 +51,9 @@ import statistics
 import struct
 import threading
 import time
+import shutil
+import subprocess
+import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, unquote
 
@@ -59,6 +75,81 @@ def tcp_info(sock):
             "min_rtt_us": struct.unpack_from("I", b, 148)[0],
             "unacked": struct.unpack_from("I", b, 24)[0],
             "delivery_rate": struct.unpack_from("Q", b, 160)[0]}    # bytes/s
+
+
+BURST_SKIP = 10 * 1448     # bytes sent in the initial pacing quantum of a burst
+LIVE_PROBE_GAIN = 1.15     # growth of a held (app-limited) live estimate per segment, cf. BBR ProbeBW
+
+
+def complete_boxes(b):
+    """Length of the prefix of b that consists of complete top-level ISO-BMFF boxes."""
+    i = 0
+    while i + 8 <= len(b):
+        n = struct.unpack_from(">I", b, i)[0]
+        if n == 1:
+            if i + 16 > len(b):
+                break
+            n = struct.unpack_from(">Q", b, i + 8)[0]
+        if n < 8 or i + n > len(b):
+            break
+        i += n
+    return i
+
+
+class LiveManager:
+    """Pseudo-live LL-DASH sources: one ffmpeg process per name, restarted on demand."""
+    def __init__(self, specs, live_root, utc_url, target=3.0, frag=0.5, seg=4.0):
+        self.src = {}
+        for sp in specs:
+            name, d = sp.split("=", 1)
+            self.src[name] = os.path.abspath(os.path.expanduser(d))
+        self.root, self.utc, self.target, self.frag, self.seg = live_root, utc_url, target, frag, seg
+        self.procs, self.lock = {}, threading.Lock()
+
+    def stop(self, name):
+        p = self.procs.pop(name, None)
+        if p and p.poll() is None:
+            p.terminate()
+            try:
+                p.wait(3)
+            except subprocess.TimeoutExpired:
+                p.kill(); p.wait()
+
+    def restart(self, name):
+        if name not in self.src:
+            return {"ok": False, "error": f"unknown live source {name}; configured: {list(self.src)}"}
+        with self.lock:
+            self.stop(name)
+            src, out = self.src[name], os.path.join(self.root, name)
+            shutil.rmtree(out, ignore_errors=True); os.makedirs(out, exist_ok=True)
+            sj = os.path.join(os.path.dirname(src.rstrip("/")), "sizes.json")
+            if os.path.exists(sj):
+                shutil.copy(sj, os.path.join(out, "sizes.json"))
+            levels = sorted(f for f in os.listdir(src) if re.match(r"v\d+\.(mp4|webm)$", f))
+            audio = next((f for f in ("a.m4a", "a.webm") if os.path.exists(os.path.join(src, f))), None)
+            cmd = ["ffmpeg", "-hide_banner", "-loglevel", "warning", "-y"]
+            for f in levels + ([audio] if audio else []):
+                cmd += ["-re", "-stream_loop", "-1", "-i", os.path.join(src, f)]
+            for i in range(len(levels)):
+                cmd += ["-map", f"{i}:v:0"]
+            if audio:
+                cmd += ["-map", f"{len(levels)}:a:0"]
+            cmd += ["-c", "copy", "-f", "dash", "-ldash", "1", "-streaming", "1", "-seg_duration", str(self.seg),
+                    "-frag_type", "duration", "-frag_duration", str(self.frag), "-window_size", "30",
+                    "-extra_window_size", "10", "-use_template", "1", "-use_timeline", "0",
+                    "-target_latency", str(self.target), "-utc_timing_url", self.utc,
+                    "-adaptation_sets", "id=0,streams=v id=1,streams=a" if audio else "id=0,streams=v",
+                    "-init_seg_name", "init-$RepresentationID$.m4s",
+                    "-media_seg_name", "chunk-$RepresentationID$-$Number%05d$.m4s",
+                    os.path.join(out, "manifest.mpd")]
+            logf = open(os.path.join(self.root, f"{name}.ffmpeg.log"), "w")
+            self.procs[name] = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT, start_new_session=True)
+            print(f"[live] {name}: ffmpeg started ({len(levels)} levels{' + audio' if audio else ''})", flush=True)
+        return {"ok": True, "name": name, "mpd": f"/live/{name}/manifest.mpd"}
+
+    def stop_all(self):
+        for n in list(self.procs):
+            self.stop(n)
 
 
 class GroundTruth:
@@ -191,8 +282,9 @@ class Pacer:
                     self.idx = (self.idx + 1) % len(self.traces)
 
 
-def build(root, cc, gt, log_path, video_levels=6, pacer=None):
+def build(root, cc, gt, log_path, video_levels=6, pacer=None, live=None):
     results, events, last_by_client = {}, {}, {}
+    live_valid = {}          # client -> last bandwidth estimate of a live segment that was NOT app-limited
     lock = threading.Lock()
     counter = [0]
     log_new = not os.path.exists(log_path)
@@ -244,6 +336,18 @@ def build(root, cc, gt, log_path, video_levels=6, pacer=None):
                     return self._json({"pacing": False})
                 k = parse_qs(u.query).get("round", ["0"])[0]
                 return self._json({"pacing": True, "round": k, "trace": pacer.select(k)})
+            if u.path == "/neurobh/time":
+                b = (datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds")
+                     .replace("+00:00", "Z")).encode()
+                self.send_response(200); self.cors()
+                self.send_header("Content-Type", "text/plain"); self.send_header("Content-Length", str(len(b)))
+                self.end_headers(); return self.wfile.write(b)
+            if u.path == "/neurobh/live/restart":
+                if live is None:
+                    return self._json({"ok": False, "error": "server started without --live"}, 400)
+                with lock:
+                    live_valid.clear()                    # new session: no bandwidth history
+                return self._json(live.restart(parse_qs(u.query).get("name", [""])[0]))
             if u.path == "/neurobh/bw":
                 rid = parse_qs(u.query).get("req", [""])[0]
                 ev = events.get(rid)
@@ -253,7 +357,11 @@ def build(root, cc, gt, log_path, video_levels=6, pacer=None):
                     r = results.get(rid) or last_by_client.get(client)
                 return self._json(r or {"kbps": None})
             path = os.path.normpath(os.path.join(root, unquote(u.path).lstrip("/")))
-            if not path.startswith(os.path.abspath(root)) or not os.path.isfile(path):
+            if not path.startswith(os.path.abspath(root)):
+                return self._json({"error": "not found"}, 404)
+            if live is not None and path.startswith(os.path.abspath(live.root) + os.sep) and SEG_RE.search(path):
+                return self.serve_live_segment(path, client)
+            if not os.path.isfile(path):
                 return self._json({"error": "not found"}, 404)
             with open(path, "rb") as f:
                 data = f.read()
@@ -267,7 +375,7 @@ def build(root, cc, gt, log_path, video_levels=6, pacer=None):
                 if m:
                     events[rid] = threading.Event()
             self.send_response(200); self.cors()
-            self.send_header("Content-Type", mimetypes.guess_type(path)[0] or
+            self.send_header("Content-Type", "application/dash+xml" if path.endswith(".mpd") else mimetypes.guess_type(path)[0] or
                              ("video/iso.segment" if path.endswith(".m4s") else "video/webm" if path.endswith(".webm") else "application/octet-stream"))
             self.send_header("Content-Length", str(len(data)))
             if m:
@@ -325,6 +433,113 @@ def build(root, cc, gt, log_path, video_levels=6, pacer=None):
                 logf.flush()
                 events[rid].set()
 
+        def serve_live_segment(self, path, client):
+            """Segment of a live source: wait until ffmpeg has created it, then stream it with HTTP
+            chunked transfer while ffmpeg appends CMAF chunks (ffmpeg writes <seg>.tmp and renames it
+            when the segment is complete)."""
+            tmp = path + ".tmp"
+            t_wait = time.time()
+            while not (os.path.exists(path) or os.path.exists(tmp)):
+                if time.time() - t_wait > 6.0:
+                    return self._json({"error": "segment not available"}, 404)
+                time.sleep(0.01)
+            try:
+                f = open(path if os.path.exists(path) else tmp, "rb")
+            except FileNotFoundError:                        # renamed in between
+                f = open(path, "rb")
+            m = SEG_RE.search(path)
+            measured = int(m.group(1)) < video_levels
+            with lock:
+                counter[0] += 1
+                rid = f"{int(time.time())}-{counter[0]}"
+                last = last_by_client.get(client, {}).get("kbps")
+                if measured:
+                    events[rid] = threading.Event()
+            self.send_response(200); self.cors()
+            self.send_header("Content-Type", "video/iso.segment")
+            self.send_header("Transfer-Encoding", "chunked")
+            if measured:
+                self.send_header("X-NeuroBH-Req", rid)
+                if last:
+                    self.send_header("X-NeuroBH-Bandwidth", f"{last:.1f}")
+            self.end_headers()
+            sock = self.connection
+            info0 = tcp_info(sock)
+            acked0 = info0["bytes_acked"] if info0 else 0
+            t0 = time.time(); sent = 0; rates = []
+            try:
+                pend = b""
+                while time.time() - t0 < 20.0:
+                    pend += f.read(4 * 1024 * 1024)
+                    done = not os.path.exists(tmp) and os.path.exists(path) and os.path.getsize(path) <= sent + len(pend)
+                    # send whole top-level boxes only (one CMAF fragment = moof+mdat per burst): the player can
+                    # only append complete fragments anyway, and a burst of a whole fragment is measurable
+                    cut = len(pend) if done else complete_boxes(pend)
+                    data, pend = pend[:cut], pend[cut:]
+                    if data:
+                        # ACK rate of one burst = bottleneck rate (the gaps between bursts are encoder-limited).
+                        # Timed from just before the write, since the write blocks while the send buffer drains;
+                        # the first ~10 packets leave in one pacing quantum, so the rate is taken from the first
+                        # ACK beyond them to the last ACK of the burst.  Bursts too small for that are not used.
+                        ti = tcp_info(sock)
+                        tb, ab = time.time(), (ti["bytes_acked"] if ti else 0)
+                        self.wfile.write(f"{len(data):x}\r\n".encode() + data + b"\r\n"); sent += len(data)
+                        tl, al, t1, a1 = tb, ab, None, None
+                        while ti and time.time() - tb < 1.0:
+                            ti = tcp_info(sock)
+                            if not ti:
+                                break
+                            if ti["bytes_acked"] > al:
+                                tl, al = time.time(), ti["bytes_acked"]
+                                if t1 is None and al - ab >= BURST_SKIP:
+                                    t1, a1 = tl, al
+                            if ti["notsent"] == 0 and ti["unacked"] == 0:
+                                break
+                            time.sleep(0.001)
+                        if len(data) >= 2 * BURST_SKIP and t1 is not None and al - a1 >= BURST_SKIP // 2 and tl - t1 > 0.003:
+                            rates.append((al - a1, tl - t1))
+                        continue
+                    if done:
+                        break                                # segment complete and fully sent
+                    time.sleep(0.01)
+                self.wfile.write(b"0\r\n\r\n")
+            finally:
+                f.close()
+            if not measured:
+                return
+            deadline = time.time() + 5.0
+            ti = tcp_info(sock)
+            while ti and (ti["notsent"] > 0 or ti["unacked"] > 0) and time.time() < deadline:
+                time.sleep(0.002); ti = tcp_info(sock)
+            t1 = time.time()
+            acked = (ti["bytes_acked"] - acked0) if (ti and info0) else sent
+            goodput = acked * 8 / 1000 / max(t1 - t0, 1e-3)      # limited by the encoder at the live edge
+            # bytes-weighted ACK rate over the busy periods (bursts of new chunks)
+            busy_b, busy_t = sum(r[0] for r in rates), sum(r[1] for r in rates)
+            # bursts too small to measure (low bitrate, one frame at a time) = app-limited segment: as in
+            # BBR, an app-limited sample may raise but never lower the estimate (else the lowest level
+            # traps the player: its goodput is its own bitrate)
+            app_limited = not rates
+            if not app_limited:
+                server = busy_b * 8 / 1000 / busy_t
+                live_valid[client] = (server, 0)
+            else:                                      # hold, and probe upwards by LIVE_PROBE_GAIN per segment
+                v, n = live_valid.get(client, (0.0, 0))
+                live_valid[client] = (v, n + 1)
+                server = max(goodput, v * LIVE_PROBE_GAIN ** (n + 1))
+            g = gt.mean(t0, t1) if gt else None
+            row = {"req": rid, "kbps": round(server, 1), "goodput_kbps": round(goodput, 1),
+                   "gt_kbps": None if g is None else round(g, 1), "t_start": t0, "t_end": t1,
+                   "app_limited": int(app_limited)}
+            with lock:
+                results[rid] = row; last_by_client[client] = row
+                logw.writerow([rid, client, self.path, m.group(1), sent, f"{t0:.3f}", f"{t1:.3f}",
+                               f"{server:.1f}", f"{goodput:.1f}", "" if g is None else f"{g:.1f}", cc or "",
+                               f"{(ti or {}).get('min_rtt_us', 0) / 1000:.1f}", (ti or {}).get("retrans", ""),
+                               f"{len(rates)}{'a' if app_limited else ''}"])
+                logf.flush()
+                events[rid].set()
+
         def log_message(self, *a):
             pass
     return H
@@ -345,6 +560,10 @@ def main():
     ap.add_argument("--pace-gt-log", default="gt_pace.csv")
     ap.add_argument("--pace-scale", type=float, default=1.0)
     ap.add_argument("--pace-cap-mbps", type=float, default=50.0)
+    ap.add_argument("--live", action="append", default=[], metavar="NAME=LEVELS_DIR",
+                    help="pseudo-live LL-DASH source (repeatable), e.g. ugc=~/neurobh/dash/ugc/_levels")
+    ap.add_argument("--live-host", default=None, help="address the player uses for this server (for UTCTiming)")
+    ap.add_argument("--live-target", type=float, default=3.0, help="target latency written into the manifest (s)")
     a = ap.parse_args()
     if not hasattr(socket, "TCP_INFO"):
         raise SystemExit("TCP_INFO is not available: run this server on Linux")
@@ -354,13 +573,23 @@ def main():
         pacer = Pacer(a.pace_trace, a.pace_zip, a.pace_gt_log, a.pace_scale, a.pace_cap_mbps)
         a.gt_log = a.pace_gt_log                     # ground truth = the pacing cap
         time.sleep(0.5)
+    live = None
+    if a.live:
+        host = a.live_host or socket.gethostbyname(socket.gethostname())
+        live = LiveManager(a.live, os.path.join(root, "live"), f"http://{host}:{a.port}/neurobh/time", a.live_target)
+        os.makedirs(live.root, exist_ok=True)
+        print(f"[live] sources: {live.src}; UTCTiming {live.utc}")
     srv = ThreadingHTTPServer(("0.0.0.0", a.port), build(root, a.cc, GroundTruth(a.gt_log) if a.gt_log else None, a.log,
-                                                a.video_levels, pacer))
+                                                a.video_levels, pacer, live))
     if a.cert:
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); ctx.load_cert_chain(a.cert, a.key)
         srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
     print(f"[media] serving {root} on :{a.port}  cc={a.cc}  gt={a.gt_log}  log={a.log}")
-    srv.serve_forever()
+    try:
+        srv.serve_forever()
+    finally:
+        if live:
+            live.stop_all()
 
 
 if __name__ == "__main__":

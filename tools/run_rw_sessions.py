@@ -11,6 +11,10 @@ Before running: 1) media server on the Linux machine   2) python deploy/abr_serv
 Example
     python tools/run_rw_sessions.py --mpd http://<server ip>:8080/bbb/manifest.mpd --network wifi --rounds 10
     python tools/run_rw_sessions.py --mpd ... --network 4g --rounds 10 --policies neurobh,robustmpc,bba
+Low-latency live (media_server.py --live NAME=<levels dir>):
+    python tools/run_rw_sessions.py --live --mpd http://<server ip>:8080/live/ugc/manifest.mpd --network 4g --rounds 6
+    -> policies neurobh, llm-neurobh, l2a, lolp, dashjs-default; the packager is restarted before every
+       session (same content and same trace for every policy); rows go to data/realworld_live.csv.
 Ctrl+C stops; re-running the same command RESUMES (sessions already in data/realworld.csv are skipped).
 If Chrome closes or crashes, it is restarted and the session is retried (up to 3 times).
 """
@@ -21,6 +25,12 @@ import time
 import urllib.parse
 
 POLICIES = ["neurobh", "llm-neurobh", "robustmpc", "pensieve", "bba", "bola", "festive", "dynamic"]
+LIVE_POLICIES = ["neurobh", "llm-neurobh", "l2a", "lolp", "dashjs-default"]
+LIVE_INTENTS = [   # live intents for llm-neurobh (latency bound = --bound)
+    "直播带货，端到端延迟不超过{b}秒，尽量不要卡顿。",
+    "Interactive live Q&A: keep the latency within {b} seconds and avoid stalls; picture quality comes next.",
+    "体育赛事直播，延迟控制在{b}秒以内，画质尽量高，但不能频繁切换。",
+]
 INTENTS = [   # used by llm-neurobh, rotated over the rounds (feasible intents from data/intents.jsonl style)
     "直播带货频道，端到端延迟不超过10秒，尽量不要卡顿。",
     "Users on a limited data plan: keep the buffer under 15 seconds and avoid wasting data.",
@@ -35,15 +45,22 @@ def main():
     ap.add_argument("--network", required=True, help="label, e.g. wifi, 4g, 5g, wifi-cubic")
     ap.add_argument("--rounds", type=int, default=10)
     ap.add_argument("--secs", type=int, default=180)
-    ap.add_argument("--policies", default=",".join(POLICIES))
+    ap.add_argument("--policies", default=None, help="comma list (default: all VoD policies, or the live set with --live)")
+    ap.add_argument("--live", action="store_true", help="low-latency live session (mpd = .../live/<name>/manifest.mpd)")
+    ap.add_argument("--target", type=float, default=3.0, help="live: target latency (s)")
+    ap.add_argument("--bound", type=float, default=4.0, help="live: latency bound (s) in the intent and in latency_ok")
     ap.add_argument("--page", default="http://127.0.0.1:8080/player.html")
     ap.add_argument("--channel", default="chrome", help="chrome | msedge | chromium")
     ap.add_argument("--gap", type=float, default=5.0, help="pause between sessions (s)")
     ap.add_argument("--shuffle", action="store_true", help="random policy order inside each round")
-    ap.add_argument("--report", default="data/realworld.csv", help="used to resume: finished sessions are skipped")
+    ap.add_argument("--report", default=None, help="used to resume: finished sessions are skipped "
+                    "(default data/realworld.csv, or data/realworld_live.csv with --live)")
+    ap.add_argument("--only-round", type=int, default=0,
+                    help="run only this round (1-based) for the given policies, e.g. to redo a session that left no report")
     a = ap.parse_args()
     from playwright.sync_api import sync_playwright
-    pols = a.policies.split(",")
+    pols = (a.policies or ",".join(LIVE_POLICIES if a.live else POLICIES)).split(",")
+    a.report = a.report or ("data/realworld_live.csv" if a.live else "data/realworld.csv")
     video = urllib.parse.urlparse(a.mpd).path.rstrip("/").split("/")[-2]
     done = count_done(a.report, a.network, video)
     if any(done.values()):
@@ -80,21 +97,30 @@ def main():
         browser = launch(p)
         fails = 0
         for r in range(a.rounds):
+            if a.only_round and r != a.only_round - 1:
+                continue
             order = pols[:]
             if a.shuffle:
                 random.Random(r).shuffle(order)
             for pol in order:
-                if done.get(pol, 0) > r:              # this round of this policy is already in the CSV
+                if not a.only_round and done.get(pol, 0) > r:   # this round of this policy is already in the CSV
                     continue
                 q = {"policy": pol, "network": a.network, "mpd": a.mpd, "secs": a.secs}
+                if a.live:
+                    q.update({"live": 1, "target": a.target, "bound": a.bound})
                 if pol == "llm-neurobh":
-                    q["intent"] = INTENTS[r % len(INTENTS)]
+                    q["intent"] = (LIVE_INTENTS[r % len(LIVE_INTENTS)].format(b=f"{a.bound:g}") if a.live
+                                   else INTENTS[r % len(INTENTS)])
                 url = a.page + "?" + urllib.parse.urlencode(q)
                 for attempt in range(3):
                     print(f"[round {r + 1}/{a.rounds}] {pol} ..." + (f" (retry {attempt})" if attempt else ""),
                           flush=True)
                     if not pace_round(a.mpd, r):          # restart trace r (also on a retry)
                         print("    trace could not be reset -> session not started, retrying", flush=True)
+                        time.sleep(10)
+                        continue
+                    if a.live and not live_restart(a.mpd, a.target):
+                        print("    live packager could not be restarted -> retrying", flush=True)
                         time.sleep(10)
                         continue
                     try:
@@ -137,6 +163,39 @@ def pace_round(mpd, r, tries=3):
             return True
         except Exception as e:
             print(f"    [pace] could not select trace (try {i + 1}/{tries}: {e})", flush=True)
+            time.sleep(3)
+    return False
+
+
+def live_restart(mpd, target, tries=3):
+    """Restart the pseudo-live packager on the media server (the stream starts again at the first
+    segment of the video) and wait until the manifest and enough segments exist to start at the
+    target latency."""
+    import json
+    import urllib.request
+    u = urllib.parse.urlparse(mpd)
+    name = u.path.rstrip("/").split("/")[-2]
+    base = f"{u.scheme}://{u.netloc}"
+    for i in range(tries):
+        try:
+            with urllib.request.urlopen(f"{base}/neurobh/live/restart?name={name}", timeout=15) as resp:
+                d = json.loads(resp.read())
+            if not d.get("ok"):
+                raise RuntimeError(d)
+            t0 = time.time()
+            while time.time() - t0 < 20:
+                try:
+                    with urllib.request.urlopen(mpd, timeout=5) as r2:
+                        if r2.status == 200:
+                            break
+                except Exception:
+                    pass
+                time.sleep(0.5)
+            time.sleep(max(target, 2.0) + 3.0)     # first segment(s) produced -> start inside the window
+            print(f"    [live] packager restarted: {name}", flush=True)
+            return True
+        except Exception as e:
+            print(f"    [live] restart failed (try {i + 1}/{tries}: {e})", flush=True)
             time.sleep(3)
     return False
 

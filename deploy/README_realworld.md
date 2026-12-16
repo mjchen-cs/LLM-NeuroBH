@@ -1,6 +1,6 @@
 # Real-World Testbed (RQ4)
 
-This guide describes how to build and run the real-world testbed. Following it step by step reproduces Fig. 9, Table 2 (smoothness intent) and Table 4 (measurement error) of the paper.
+This guide describes how to build and run the real-world testbed. Following it step by step reproduces Fig. 7, Table III (smoothness intent), Table IV (results per video) and the measurement-error and low-latency live results of the paper (IEEE TMM version).
 
 If you only want to regenerate the figures and tables from the logs of the paper's runs, skip to [Section 7](#7-analysis). Those logs are included in `data/`.
 
@@ -205,7 +205,7 @@ This deletes the logs of the paper's runs as well. Back them up first if you wan
 
 ---
 
-## 5. Experiments (Fig. 9 and Table 2)
+## 5. Experiments (Fig. 7, Tables III and IV)
 
 Each group takes two steps:
 
@@ -220,6 +220,34 @@ Each group takes two steps:
 | 4 | Oboe (ToS video) | as #1, with `oboe.zip --pace-cap-mbps 30` | `python tools/run_rw_sessions.py --mpd http://<JETSON_IP>:8080/tos/manifest.mpd --network emu-oboe --rounds 6` | about 3 h |
 | 5 | 3G + smoothness intent | same as #1 (`hsdpa.zip`) | `python tools/run_rw_sessions.py --mpd http://<JETSON_IP>:8080/bbb/manifest.mpd --network emu-3g --rounds 6 --policies neurobh-smooth` | about 20 min |
 | 6 | FCC + smoothness intent | same as #2 (`fcc.zip`) | as #5, with `--network emu-fcc` | about 20 min |
+| 7 | 4G, more content (Table IV) | same as #3 | as #3, with `.../ugc/manifest.mpd` and then `.../meridian/manifest.mpd` | about 3 h each |
+| 8 | Oboe, more content (Table IV) | same as #4 | as #4, with `.../ugc/manifest.mpd` and then `.../meridian/manifest.mpd` | about 3 h each |
+
+`--only-round K` re-runs only round K (for example a session that left no report) of the given `--policies`.
+
+### Low-latency live streaming
+
+The live source replays an encoded video in real time with ffmpeg (≥ 4.4, e.g. `sudo apt install ffmpeg` on Ubuntu 22.04) as LL-DASH: 4 s segments of 0.5 s CMAF chunks, target latency 3 s. Segments are sent with HTTP chunked transfer while ffmpeg writes them.
+
+1. **J (once):** copy `dash/<video>/_levels/` (the per-level MP4s written by `tools/encode_dash.py`) and `dash/<video>/sizes.json` to the server, and run `sudo sysctl -w net.ipv4.tcp_slow_start_after_idle=0`.
+2. **Calibration (optional, about 2 min).** Start the server with a step trace and compare its bandwidth samples with the paced rate; a median ratio of 0.8–1.1 is expected:
+
+```bash
+# J
+python3 -c "print('\n'.join(f'{t} {[1.5,3.0,6.0][min(t//30,2)]}' for t in range(100)))" > calib_trace.txt
+python3 media_server.py --root ~/neurobh/dash --port 8080 --cc cubic --live ugc=~/neurobh/dash/ugc/_levels --live-host <JETSON_IP> --pace-trace calib_trace.txt
+# W3
+python tools/live_calib.py --server http://<JETSON_IP>:8080 --name ugc
+```
+
+3. **Runs.** Add the live source to the commands of groups #3 and #4 and run the live sessions:
+
+| # | Network | J: media-server command | W3: experiment command |
+|---|---|---|---|
+| 9 | 4G, live | as #3, plus `--live ugc=~/neurobh/dash/ugc/_levels --live-host <JETSON_IP>` | `python tools/run_rw_sessions.py --live --mpd http://<JETSON_IP>:8080/live/ugc/manifest.mpd --network emu-4g --rounds 6 --secs 180` |
+| 10 | Oboe, live | as #4, plus the same `--live ...` options | as #9, with `--network emu-oboe` |
+
+The live policies are `neurobh`, `llm-neurobh` (three live intents with a 4 s latency bound), `l2a` (L2A-LL), `lolp` (LoL+) and `dashjs-default`. All of them use the same dash.js low-latency settings (`liveDelay` = target, live catch-up, UTC timing from `/neurobh/time`); only the ABR rule differs. Before each session the script restarts the live source, so every policy starts from the first segment of the video. Live sessions are logged to `data/realworld_live.csv` and `data/realworld_live_chunks.csv`.
 
 Expected output in W3:
 
@@ -271,8 +299,10 @@ python experiments/exp_smooth.py    # smoothness: soft weight vs. hard constrain
 
 ```powershell
 scp <user>@<JETSON_IP>:~/neurobh/server_log.csv data/server_log.csv
-python experiments/plot_testbed.py     # -> results/rw_summary.csv, rw_sessions.csv, figs/fig_rw.pdf (Fig. 9)
-python experiments/rw_measurement.py   # -> results/tab_rw_measurement.*, tab_rw_prediction.*, tab_rw_per_network.csv (Table 4)
+python experiments/plot_testbed.py     # -> results/rw_summary.csv, rw_sessions.csv, figs/fig_rw.pdf (Fig. 7)
+python experiments/rw_measurement.py   # -> results/tab_rw_measurement.*, tab_rw_prediction.*, tab_rw_per_network.csv (measurement error)
+python experiments/rw_content.py       # -> results_tmm/rw_content_*.csv (Table IV: measured VMAF, P.1203 MOS)
+python experiments/rw_live.py          # -> results_tmm/rw_live_summary.csv (low-latency live)
 ```
 
 How the analysis works:
@@ -315,11 +345,13 @@ How the analysis works:
 | File | Purpose |
 |---|---|
 | `tools/encode_dash.py` | Encodes the 6-level DASH ladder with ffmpeg. Writes `sizes.json`, Pensieve-format `video_size_*` and an optional `vmaf.csv`. |
-| `deploy/media_server.py` | Media server. Serves the DASH content, measures each chunk via TCP_INFO and provides `/neurobh/bw` and `/neurobh/pace`. Options: `--pace-zip` (trace pacing) and `--cc` (congestion control). |
+| `deploy/media_server.py` | Media server. Serves the DASH content, measures each chunk via TCP_INFO and provides `/neurobh/bw` and `/neurobh/pace`. Options: `--pace-zip` (trace pacing), `--cc` (congestion control) and `--live` (LL-DASH source, `/neurobh/live/restart`, `/neurobh/time`). |
 | `deploy/abr_server.py` | ABR decision service with `/decide`, `/intent` and `/report`. Writes `data/realworld*.csv`. Policies include `neurobh-smooth`. |
 | `deploy/player.html`, `deploy/neurobh_rule.js`, `deploy/dash.all.min.js` | Player page, custom dash.js ABR rule, local copy of dash.js 4.7.4 |
-| `tools/run_rw_sessions.py` | Session automation: preflight checks, paired traces, resume, automatic Chrome recovery |
+| `tools/run_rw_sessions.py` | Session automation: preflight checks, paired traces, resume, automatic Chrome recovery, `--live`, `--only-round` |
+| `tools/live_calib.py` | Calibration of the live bandwidth samples against the paced rate |
 | `tools/tc_replay.py` | `tc`-based trace shaping for Linux servers with htb/netem |
-| `experiments/plot_testbed.py` | Fig. 9 and summary tables |
-| `experiments/rw_measurement.py` | Table 4 (measurement and prediction error) |
+| `experiments/plot_testbed.py` | Fig. 7 and summary tables |
+| `experiments/rw_measurement.py` | Measurement and prediction error |
+| `experiments/rw_content.py`, `experiments/rw_live.py` | Table IV (per video) and the low-latency live results |
 | `experiments/exp_eta.py`, `experiments/exp_smooth.py` | η sensitivity and smoothness intent (simulation) |

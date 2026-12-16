@@ -22,6 +22,8 @@
  *   3) else the client-side chunk throughput (bytes / download time)
  * Baselines use 3) by default, as in an unmodified player (set NeuroBHRule.serverBw).
  * NeuroBHRule.info = contents of sizes.json (real per-segment sizes and VMAF), optional.
+ * NeuroBHRule.live = true for low-latency live (CMAF chunked transfer): the server then uses the
+ *   chunked-transfer worst case in the shield, and the latency target (not max_buffer) bounds the buffer.
  */
 var NEUROBH_SERVER = 'http://localhost:8333';
 
@@ -76,14 +78,18 @@ function NeuroBHRuleClass() {
     const mediaInfo = rulesContext.getMediaInfo();
     const bitrates = mediaInfo.bitrateList.map(b => b.bandwidth);       // bps
     const ls = lastSample(dashMetrics, mediaType);
-    if (ls) { samples.push(ls.kbps); dlTimes.push(ls.dt); }
+    // live: the transfer of a segment is paced by the encoder (~segment duration); the network-limited
+    // download time is bytes / sampled bandwidth
+    if (ls) { samples.push(ls.kbps); dlTimes.push(NeuroBHRule.live ? ls.bytes * 8 / 1000 / Math.max(ls.kbps, 1) : ls.dt); }
     const segDur = (NeuroBHRule.info && NeuroBHRule.info.seg_dur) || 4.0;
     const buffer = dashMetrics.getCurrentBufferLevel(mediaType) || 0;
     const video = NeuroBHRule.player ? NeuroBHRule.player.getVideoElement() : null;
     const t = video ? video.currentTime : 0;
     const info = NeuroBHRule.info;
     const nChunks = info ? info.n_chunks : 1000;
-    const idx = Math.min(Math.round((t + buffer) / segDur), nChunks - 1);   // index of the next segment
+    // index of the next segment (a pseudo-live source loops the encoded video: wrap around)
+    const pos = Math.round((t + buffer) / segDur);
+    const idx = NeuroBHRule.live ? pos % nChunks : Math.min(pos, nChunks - 1);
     const nextSizes = info ? info.sizes.map(lv => lv[idx]) : bitrates.map(b => b / 8 * segDur);
     const nextVmaf = info && info.vmaf ? info.vmaf.map(lv => lv[idx]) : null;
     const body = {
@@ -92,7 +98,8 @@ function NeuroBHRuleClass() {
       max_buffer: maxBuffer, prev_level: prevLevel,
       samples_kbps: samples.slice(-8), dl_times: dlTimes.slice(-8), levels: levels.slice(-8),
       next_sizes: nextSizes, next_vmaf: nextVmaf,
-      remaining: Math.max(nChunks - idx, 1), chunk: idx, is_dynamic: false,
+      remaining: NeuroBHRule.live ? 1000 : Math.max(nChunks - idx, 1), chunk: idx, is_dynamic: false,
+      live: NeuroBHRule.live ? 1 : 0,
       // per-chunk measurement log (written to data/realworld_chunks.csv by abr_server.py)
       last: ls ? { req: ls.req, client_kbps: ls.client, server_kbps: ls.server, dl_time: ls.dt,
                    bytes: ls.bytes } : null
@@ -106,7 +113,7 @@ function NeuroBHRuleClass() {
       xhr.send(JSON.stringify(body));
       const d = JSON.parse(xhr.responseText);
       level = d.level; maxBuffer = d.max_buffer;
-      if (NeuroBHRule.player) {
+      if (NeuroBHRule.player && !NeuroBHRule.live) {      // live: the buffer is set by the latency target
         NeuroBHRule.player.updateSettings({ streaming: { buffer: {
           bufferTimeAtTopQuality: maxBuffer, bufferTimeAtTopQualityLongForm: maxBuffer, stableBufferTime: maxBuffer } } });
       }

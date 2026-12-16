@@ -176,14 +176,14 @@ def fig_llm(cfg):
     metrics = [("pass_first", "Verified@1"), ("verified_final", "Verified@K"), ("prio_pm1", "Priority ±1"),
                ("profile_ok", "Net. profile"), ("sem_exact", "Constraint exact"), ("conflict_detected", "Conflict det.")]
     cols = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#6250d6"]
-    fig, ax = plt.subplots(1, 2, figsize=(7.16, 2.0), gridspec_kw={"width_ratios": [1.6, 1]})
+    fig, ax = plt.subplots(1, 2, figsize=(7.16, 2.12), gridspec_kw={"width_ratios": [1.6, 1]})
     models = list(full.index); n = len(metrics); w = 0.8 / n
     for j, (m, lab) in enumerate(metrics):
         ax[0].bar(np.arange(len(models)) + (j - n / 2 + 0.5) * w, full[m].values * 100, w * 0.92,
                   color=cols[j], label=lab)
-    ax[0].set_xticks(range(len(models))); ax[0].set_xticklabels(models)
+    ax[0].set_xticks(range(len(models))); ax[0].set_xticklabels(models, rotation=20, ha="right", rotation_mode="anchor")
     ax[0].set_ylabel("%"); ax[0].set_ylim(0, 105); ax[0].grid(axis="x", visible=False)
-    ax[0].legend(ncol=3, frameon=False, loc="upper center", bbox_to_anchor=(0.5, 1.28))
+    ax[0].legend(ncol=3, frameon=False, loc="lower center", bbox_to_anchor=(0.5, 1.02))
     ax[0].set_xlabel("(a) Spec quality of the full pipeline")
     # first-reply failure stages
     runs = f"{cfg['results']}/llm_runs.jsonl"
@@ -197,9 +197,9 @@ def fig_llm(cfg):
             v = np.array([(df[df.model == m].first_stage == st).mean() * 100 for m in models])
             ax[1].bar(range(len(models)), v, 0.6, bottom=bottom, color=c, label=st, edgecolor="white", linewidth=0.8)
             bottom += v
-        ax[1].set_xticks(range(len(models))); ax[1].set_xticklabels(models)
-        ax[1].set_ylabel("First reply (%)"); ax[1].grid(axis="x", visible=False)
-        ax[1].legend(ncol=4, frameon=False, loc="upper center", bbox_to_anchor=(0.5, 1.28), fontsize=6)
+        ax[1].set_xticks(range(len(models))); ax[1].set_xticklabels(models, rotation=20, ha="right", rotation_mode="anchor")
+        ax[1].set_ylabel("First reply (%)"); ax[1].set_ylim(0, 100); ax[1].grid(axis="x", visible=False)
+        ax[1].legend(ncol=4, frameon=False, loc="lower center", bbox_to_anchor=(0.5, 1.02), fontsize=6.5, columnspacing=0.8, handlelength=1.2)
         ax[1].set_xlabel("(b) Verifier stage of the first reply")
     fig.tight_layout()
     stamp(fig, cfg, "exp_llm"); save(fig, cfg, "fig_llm_quality.pdf")

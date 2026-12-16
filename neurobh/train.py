@@ -25,7 +25,7 @@ from .shield import Shield
 from .spec import random_spec, default_spec
 from .traces import get_traces
 from .verifier import Verifier
-from .video import get_videos
+from .video import get_videos, load_video_list
 
 
 def build_spec_pool(n, seed, log=print):
@@ -45,7 +45,9 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--traces", default="data/traces/train,data/traces/puffer",
                     help="comma-separated trace folders/zips; missing ones are skipped")
-    ap.add_argument("--videos", default="data/videos/train")
+    ap.add_argument("--videos", default="data/videos/train",
+                    help="folder, or comma-separated folders and syn:N, e.g. data/videos_multi/bbb,data/videos_multi/tos,syn:5")
+    ap.add_argument("--init", default=None, help="start from this checkpoint (fine-tuning) instead of random weights")
     ap.add_argument("--out", default="ckpt/neurobh.pt")
     ap.add_argument("--steps", type=int, default=2_000_000)
     ap.add_argument("--rollout", type=int, default=4096)
@@ -64,7 +66,7 @@ def main():
     torch.manual_seed(a.seed); np.random.seed(a.seed)
     os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True)
     traces = get_traces(a.traces, "medium", seed=a.seed)
-    videos = get_videos(a.videos)
+    videos = load_video_list(a.videos) if ("," in a.videos or a.videos.startswith("syn:")) else get_videos(a.videos)
     pred = None
     if a.predictor == "gru":
         if os.path.exists(a.predictor_ckpt):
@@ -77,6 +79,8 @@ def main():
     env = StreamingEnv(traces, videos, measure=a.measure, predictor=pred, seed=a.seed,
                        fixed_max_buffer=60.0 if a.no_buffer_action else None)
     agent = Agent(env.K, buffer_action=not a.no_buffer_action)
+    if a.init:
+        agent.net.load_state_dict(Agent.load(a.init).net.state_dict()); print(f"[train] initialised from {a.init}")
     pool = [default_spec()] if a.fixed_spec else build_spec_pool(a.pool, a.seed)
     rng = np.random.default_rng(a.seed)
 

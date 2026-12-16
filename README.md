@@ -2,9 +2,9 @@
 
 Code and data for the paper
 
-> **LLM-NeuroBH: Verifiable Intent-Driven Adaptive Video Streaming Services with Large Language Models**
-> Miaojiang Chen, Wenjing Xiao, Haiqiang Chen, Min Chen, Ahmed Farouk, Houbing Herbert Song, Athanasios V. Vasilakos
-> Submitted to *IEEE Transactions on Services Computing*.
+> **LLM-NeuroBH: Intent-Driven, QoE-Aware Adaptive Video Streaming with Verifiable Large Language Model Configuration**
+> Miaojiang Chen, Wenjing Xiao, Haiqiang Chen, Min Chen, Athanasios V. Vasilakos, Houbing Herbert Song
+> Submitted to *IEEE Transactions on Multimedia*.
 
 LLM-NeuroBH turns a natural-language service intent (e.g. *"live-commerce stream, keep latency under 10 s and avoid stalls"*) into a verified service specification and executes it with a neurosymbolic ABR policy:
 
@@ -16,8 +16,9 @@ The LLMs are used through **free OpenAI-compatible APIs**. They are not trained 
 
 The repository contains:
 
-- **Simulation experiments**: RQ1–RQ3, RQ5, the ablations, and the η-sensitivity and smoothness experiments.
-- **Real-world testbed**: RQ4. A Jetson media server, a dash.js player in Chrome and an ABR decision service. See [`deploy/README_realworld.md`](deploy/README_realworld.md).
+- **Simulation experiments**: RQ1–RQ3, RQ5, the ablations, and the η-sensitivity and smoothness experiments. RQ1 uses five videos (Envivo-Dash3, Big Buck Bunny, Tears of Steel, Meridian, a YouTube-UGC feed) with measured per-chunk VMAF, nine baselines including SODA and Comyco, and ITU-T P.1203 MOS.
+- **QoE metric validation** against two public subjective databases (LIVE-NFLX-II, Waterloo SQoE-III).
+- **Real-world testbed**: RQ4. A Jetson media server, a dash.js player in Chrome and an ABR decision service, for video on demand and for low-latency live streaming (LL-DASH with CMAF chunks, compared with L2A-LL and LoL+). See [`deploy/README_realworld.md`](deploy/README_realworld.md).
 
 ---
 
@@ -58,6 +59,8 @@ conda create -n neurobh python=3.10 -y
 conda activate neurobh
 pip install -r requirements.txt
 ```
+
+`requirements.txt` installs the ITU-T P.1203 reference implementation from GitHub (`itu-p1203`); it is used for the MOS columns of the TMM experiments.
 
 - For GPU training, install the PyTorch build that matches your CUDA version (see pytorch.org). The paper used an RTX 5090 with CUDA 12.8. Everything also runs on CPU, only slower.
 - The real-world testbed additionally needs ffmpeg, Google Chrome and a Linux media server. See [`deploy/README_realworld.md`](deploy/README_realworld.md).
@@ -119,7 +122,7 @@ python tools/convert_puffer.py --raw data/puffer_raw --out data/traces/puffer.zi
 
 ### Videos
 
-Each simulated video lives in `data/videos/{train,test}/<name>/`. It needs the files `video_size_0 … video_size_5` (Pensieve format) and can optionally have a `vmaf.csv` file with columns `chunk,level,vmaf`. Without `vmaf.csv`, the logarithmic rate-quality model of the paper is used.
+Each simulated video lives in `data/videos/{train,test}/<name>/` (training and the original RQ1 run) or in `data/videos_multi/<name>/` (the five test videos of the TMM experiments: `envivo`, `bbb`, `tos`, `meridian`, `ugc`). It needs the files `video_size_0 … video_size_5` (Pensieve format) and can optionally have a `vmaf.csv` file with columns `chunk,level,vmaf`. Without `vmaf.csv`, the logarithmic rate-quality model of the paper is used. The `vmaf.csv` files in `data/videos_multi/` are libvmaf (v0.6.1) scores of our own DASH encodes (`tools/encode_dash.py --vmaf`); the videos themselves are not redistributed.
 
 ### Intents
 
@@ -166,6 +169,23 @@ python experiments/exp_smooth.py
 python experiments/plot_all.py
 ```
 
+### TMM experiments (five videos, P.1203, QoE validation, testbed per video, low-latency live)
+
+```bash
+# Comyco baseline (imitation of an MPC oracle; writes ckpt/comyco.pt, included)
+python experiments/train_comyco.py
+# RQ1: NeuroBH vs. nine baselines on five videos, 500 sessions per network class, VMAF-QoE + P.1203 MOS
+python experiments/exp_tmm.py --per-video 100 --procs 8          # -> results_tmm/tmm_{slow,medium,fast}.csv
+python experiments/plot_tmm.py                                   # -> figs/fig_abr_{slow,medium,fast}.pdf
+# Validity of the QoE measures (needs the two databases, see below)
+python experiments/exp_qoe_validation.py <path to qoeval>        # -> results_tmm/qoe_validation.csv
+# Testbed results per video (Table IV) and low-latency live streaming
+python experiments/rw_content.py                                 # -> results_tmm/rw_content_*.csv
+python experiments/rw_live.py                                    # -> results_tmm/rw_live_summary.csv
+```
+
+`exp_qoe_validation.py` expects `<root>/live_nflx2/nflx2_segments.json` (per-segment height, bitrate, VMAF and the rebuffering timeline of the 420 LIVE-NFLX-II sessions, with their MOS) and `<root>/sqoe3_raw/data.csv` plus `streaming_logs/` of Waterloo SQoE-III. Both databases must be requested from their authors and are not redistributed here.
+
 The scripts `run_all.sh` (Linux/macOS) and `run_all.ps1` (Windows) run steps (1)–(8) in order. Steps (1)–(2) overwrite the checkpoints in `ckpt/`.
 
 `run_smoke.sh` is a pipeline check of about 5 minutes. It uses synthetic data, the mock LLM and a few training steps. It backs up `ckpt/` and `results/` first, then overwrites them, and prints how to restore the backups when it finishes.
@@ -174,24 +194,24 @@ Figures are written to `figs/` (the `figures` key in `configs/exp.yaml`).
 
 ---
 
-## 5. Mapping to the paper
+## 5. Mapping to the paper (TMM version)
 
 | Paper | Script | Output |
 |---|---|---|
-| Fig. 6: NeuroBH vs. baselines (slow / medium / fast) | `exp_abr.py`, `exp_llm_abr.py` → `plot_all.py` | `results/abr_*.csv` → `figs/fig_abr_*.pdf` |
-| Fig. 7: spec quality of the four LLMs | `exp_llm.py` → `plot_all.py` | `results/llm_runs.jsonl`, `llm_summary.csv` → `figs/fig_llm_quality.pdf` |
-| Table 1: ablation of the intent-compilation pipeline | `exp_llm.py` → `plot_all.py` | `results/tab_llm_ablation.tex` |
-| Fig. 8: end-to-end intent-driven streaming | `exp_e2e.py` → `plot_all.py` | `results/e2e.csv` → `figs/fig_e2e.pdf` |
-| Fig. 9: real-world testbed | testbed → `plot_testbed.py` | `data/realworld*.csv` → `results/rw_summary.csv`, `figs/fig_rw.pdf` |
-| Table 2: smoothness intent on slow networks (simulation + testbed) | `exp_smooth.py`, testbed | `results/smooth_summary.csv`, `results/rw_summary.csv` |
-| Table 3: measurement / prediction error, original HTTP/3 testbed | original testbed | numbers reported in the paper; raw data not included |
-| Table 4: measurement error, new testbed | `rw_measurement.py` | `results/tab_rw_per_network.csv` |
-| Text: held-out prediction error and η | `exp_predictor.py` | `results/tab_prediction.csv`, `results/eta.json` |
-| Text: ablation (w/o NS, A2C, Pensieve) | `exp_abr.py` | `results/abr_*.csv` |
-| Text: η sensitivity | `exp_eta.py` | `results/eta_summary.csv` |
-| Table 5: runtime overhead | `exp_overhead.py` → `plot_all.py` | `results/overhead.csv`, `tab_overhead.tex` |
+| Fig. 4: NeuroBH vs. baselines on five videos (slow / medium / fast) | `exp_tmm.py` → `plot_tmm.py` | `results_tmm/tmm_*.csv` → `figs/fig_abr_*.pdf` |
+| Text: validity of the QoE measures (SROCC/KRCC/PLCC) | `exp_qoe_validation.py` | `results_tmm/qoe_validation.csv` |
+| Fig. 5: spec quality of the four LLMs | `exp_llm.py` → `plot_all.py` | `results/llm_runs.jsonl`, `llm_summary.csv` → `figs/fig_llm_quality.pdf` |
+| Table I: ablation of the intent-to-spec pipeline | `exp_llm.py` → `plot_all.py` | `results/tab_llm_ablation.tex` |
+| Fig. 6, Table II: end-to-end intent-driven streaming, intent satisfaction | `exp_e2e.py` → `plot_all.py` | `results/e2e.csv` (`any_violation`) → `figs/fig_e2e.pdf` |
+| Table III: smoothness intent on weak networks (simulation + testbed) | `exp_smooth.py`, testbed | `results/smooth_summary.csv`, `results/rw_summary.csv` |
+| Fig. 7: real-world testbed | testbed → `plot_testbed.py` | `data/realworld*.csv` → `results/rw_summary.csv`, `figs/fig_rw.pdf` |
+| Table IV: testbed results per video (measured VMAF, P.1203) | `rw_content.py` | `results_tmm/rw_content_summary.csv` |
+| Text: low-latency live streaming (L2A-LL, LoL+) | testbed (`--live`) → `rw_live.py` | `data/realworld_live*.csv` → `results_tmm/rw_live_summary.csv` |
+| Text: measurement / prediction error | `rw_measurement.py`, `exp_predictor.py` | `results/tab_rw_per_network.csv`, `results/tab_prediction.csv`, `results/eta.json` |
+| Text: ablation (w/o NS, A2C, Pensieve), η sensitivity | `exp_abr.py`, `exp_eta.py` | `results/abr_*.csv`, `results/eta_summary.csv` |
+| Table V: runtime overhead | `exp_overhead.py` → `plot_all.py` | `results/overhead.csv`, `tab_overhead.tex` |
 
-Error bars in Fig. 6 are 95% Student-t confidence intervals over the 200 sessions. Error bars in Fig. 9 are 95% within-round (Cousineau–Morey) confidence intervals over the 6 paired testbed rounds.
+Error bars in Fig. 4 are 95% Student-t confidence intervals over the 500 sessions per network class. Error bars in Fig. 7 are 95% within-round (Cousineau–Morey) confidence intervals over the 6 paired testbed rounds.
 
 ---
 
@@ -202,6 +222,8 @@ Error bars in Fig. 6 are 95% Student-t confidence intervals over the 200 session
 | Buffer-based | BBA, BOLA |
 | Rate-based | FESTIVE |
 | Hybrid | DYNAMIC (dash.js default rule), RobustMPC |
+| Imitation learning | Comyco (MM 2019), re-implemented: behaviour cloning with DAgger from an MPC oracle that knows the future bandwidth (`experiments/train_comyco.py`) |
+| Low-latency live (testbed only) | L2A-LL and LoL+, the low-latency rules built into dash.js 4.7.4, with dash.js live catch-up |
 | Recent | SODA (SIGCOMM 2024), re-implemented from the paper. Its weights are grid-searched on the training traces (`python experiments/exp_abr.py --tune-soda`). To re-run only SODA and merge it into the existing results: `python experiments/exp_abr.py --policies SODA` |
 | Learning-based | Pensieve (same traces and network architecture, no shield) |
 | LLM-based | **LLM-ABR (direct):** the LLM picks the bitrate for every chunk, and the API latency counts as decision delay. **LLM-ABR (no delay):** the same, but the latency is ignored. **LLM-ABR (direct, intent):** the service intent is added to the prompt (RQ3). |
@@ -225,12 +247,16 @@ The testbed uses four components:
 - a static page server for the dash.js player;
 - the session automation script (`tools/run_rw_sessions.py`), which drives Chrome through Playwright.
 
-The raw logs of the paper's runs are included (`data/realworld.csv`, `data/realworld_chunks.csv`, `data/server_log.csv`), so Fig. 9 and Table 4 can be regenerated directly:
+The raw logs of the paper's runs are included (`data/realworld.csv`, `data/realworld_chunks.csv`, `data/server_log.csv`, and `data/realworld_live*.csv` for the live runs), so the testbed figure and tables can be regenerated directly:
 
 ```bash
 python experiments/plot_testbed.py
 python experiments/rw_measurement.py
+python experiments/rw_content.py
+python experiments/rw_live.py
 ```
+
+**Low-latency live mode.** `media_server.py --live NAME=<levels dir>` replays an encoded video in real time as LL-DASH (ffmpeg ≥ 4.4; 4 s segments of 0.5 s CMAF chunks, sent with HTTP chunked transfer while they are written). `player.html?live=1&target=3&bound=4` enables dash.js low-latency playback for every policy, and `tools/run_rw_sessions.py --live` restarts the live source before each session. The server samples the bandwidth from the ACK rate of each chunk burst; `tools/live_calib.py` checks these samples against the paced rate. For live sessions NeuroBH is not retrained: the shield uses the chunked-transfer worst case and the policy observes the equivalent VoD buffer (`Shield.chunked`, `NeuroBHPolicy.obs_buffer_offset`).
 
 The full setup and run instructions are in **[`deploy/README_realworld.md`](deploy/README_realworld.md)**.
 
@@ -247,15 +273,17 @@ The full setup and run instructions are in **[`deploy/README_realworld.md`](depl
 
 - `deploy/dash.all.min.js`: dash.js v4.7.4 (BSD-3-Clause, DASH Industry Forum).
 - Trace datasets: Pensieve (FCC, HSDPA/Norway), Oboe, Lumos5G and Puffer. Please cite the original datasets when you use them.
-- Test videos for the testbed: *Big Buck Bunny* and *Tears of Steel* (© Blender Foundation, CC BY 3.0). They are downloaded and encoded locally, not redistributed here.
+- Test videos: *Big Buck Bunny* and *Tears of Steel* (© Blender Foundation, CC BY 3.0), *Meridian* (Netflix Open Content) and a clip of the YouTube UGC dataset (Wang et al., MMSP 2019). They are downloaded and encoded locally and not redistributed; only per-chunk sizes and VMAF scores are included.
+- QoE databases: LIVE-NFLX-II (Bampis et al., IEEE TIP 2021) and Waterloo SQoE-III (Duanmu et al., IEEE TBC 2018). Request them from their authors.
+- ITU-T P.1203 reference implementation (`itu-p1203`, Robitza et al.).
 
 ## Citation
 
 ```bibtex
 @article{chen2026llmneurobh,
-  title   = {{LLM-NeuroBH}: Verifiable Intent-Driven Adaptive Video Streaming Services with Large Language Models},
-  author  = {Chen, Miaojiang and Xiao, Wenjing and Chen, Haiqiang and Chen, Min and Farouk, Ahmed and Song, Houbing Herbert and Vasilakos, Athanasios V.},
-  journal = {IEEE Transactions on Services Computing},
+  title   = {{LLM-NeuroBH}: Intent-Driven, {QoE}-Aware Adaptive Video Streaming with Verifiable Large Language Model Configuration},
+  author  = {Chen, Miaojiang and Xiao, Wenjing and Chen, Haiqiang and Chen, Min and Vasilakos, Athanasios V. and Song, Houbing Herbert},
+  journal = {IEEE Transactions on Multimedia},
   note    = {under review},
   year    = {2026}
 }

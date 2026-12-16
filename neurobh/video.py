@@ -78,3 +78,18 @@ def get_videos(folder=None, bitrates=C.BITRATES_KBPS, n_syn=5, seed=0):
             return vids
     print(f"[video] WARNING: '{folder}' not found -> using SYNTHETIC videos (smoke test only)")
     return [Video.synthetic(bitrates, seed=seed + i) for i in range(n_syn)]
+
+
+def load_video_list(spec, bitrates=C.BITRATES_KBPS, seed=0):
+    """Comma-separated list of video folders (each may hold several Pensieve-format
+    sub-folders with optional vmaf.csv) and/or 'syn:N' for N synthetic videos.
+    Example: 'data/videos_multi/bbb,data/videos_multi/tos,syn:5'."""
+    vids = []
+    for part in [p.strip() for p in spec.split(",") if p.strip()]:
+        if part.startswith("syn:"):
+            n = int(part[4:])
+            vids += [Video.synthetic(bitrates, seed=seed + i) for i in range(n)]
+        else:
+            vids += get_videos(part, bitrates)
+    print("[video] using", [(v.name, v.n_chunks, "vmaf.csv" if not v.name.startswith("syn") else "model") for v in vids])
+    return vids
